@@ -38,7 +38,7 @@ pub enum DecodeError {
     UnknownPacket { id: u8 },
 
     #[error("unsupported motor configuration signature: 0x{signature:X}")]
-    UnsupportedMcConf { signature: u32 },
+    UnsupportedMotorConfig { signature: u32 },
 
     #[error("the frame structure is frame")]
     InvalidFrame,
@@ -54,7 +54,7 @@ enum CommandId {
     SetRpm = 8,
     SetPos = 9,
     SetHandbrake = 10,
-    GetMcConf = 14,
+    GetMotorConfig = 14,
     Reboot = 29,
     Alive = 30,
     ForwardCan = 34,
@@ -82,7 +82,7 @@ impl TryFrom<u8> for CommandId {
             id if id == CommandId::SetRpm as u8 => Ok(CommandId::SetRpm),
             id if id == CommandId::SetPos as u8 => Ok(CommandId::SetPos),
             id if id == CommandId::SetHandbrake as u8 => Ok(CommandId::SetHandbrake),
-            id if id == CommandId::GetMcConf as u8 => Ok(CommandId::GetMcConf),
+            id if id == CommandId::GetMotorConfig as u8 => Ok(CommandId::GetMotorConfig),
             id if id == CommandId::Reboot as u8 => Ok(CommandId::Reboot),
             id if id == CommandId::Alive as u8 => Ok(CommandId::Alive),
             id if id == CommandId::ForwardCan as u8 => Ok(CommandId::ForwardCan),
@@ -246,7 +246,7 @@ pub enum Command<'a> {
 
     /// Reads motor configuration using the reply configuration signature.
     /// Does not write configuration or run motor detection.
-    GetMcConf,
+    GetMotorConfig,
 
     /// Reboots the VESC controller.
     Reboot,
@@ -326,8 +326,8 @@ impl<'a> Command<'a> {
                 packer.pack_u8(CommandId::SetHandbrake as u8)?;
                 packer.pack_f32(*current, 1000.0)?;
             }
-            Self::GetMcConf => {
-                packer.pack_u8(CommandId::GetMcConf as u8)?;
+            Self::GetMotorConfig => {
+                packer.pack_u8(CommandId::GetMotorConfig as u8)?;
             }
             Self::Reboot => {
                 packer.pack_u8(CommandId::Reboot as u8)?;
@@ -710,6 +710,8 @@ pub struct Stats {
 /// controller after sending commands.
 #[derive(Debug, Copy, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+// The owned configuration reply keeps the decoder allocation-free.
+#[allow(clippy::large_enum_variant)]
 pub enum CommandReply {
     /// Firmware version in response to [`Command::FwVersion`].
     FwVersion(FwVersion),
@@ -718,9 +720,8 @@ pub enum CommandReply {
     /// all available sensor readings and status information.
     GetValues(Values),
 
-    /// Compact motor configuration summary in response to [`Command::GetMcConf`].
-    /// Use [`crate::McConfView`] for all settings grouped like VESC Tool.
-    GetMcConf(crate::McConf),
+    /// Complete motor configuration in response to [`Command::GetMotorConfig`].
+    GetMotorConfig(crate::MotorConfig),
 
     /// Selective telemetry data in response to [`Command::GetValuesSelective`].
     /// Contains only the data fields that were requested via the
@@ -746,8 +747,8 @@ impl CommandReply {
         Ok(match unpacker.unpack_u8()?.try_into()? {
             CommandId::FwVersion => Self::unpack_fw_version(unpacker)?,
             CommandId::GetValues => Self::unpack_get_values(unpacker)?,
-            CommandId::GetMcConf => {
-                Self::GetMcConf(crate::McConf::unpack_from(unpacker, payload_len)?)
+            CommandId::GetMotorConfig => {
+                Self::GetMotorConfig(crate::MotorConfig::unpack_from(unpacker, payload_len)?)
             }
             CommandId::GetValuesSelective => Self::unpack_get_values_selective(unpacker)?,
             CommandId::GetValuesSetupSelective => {
@@ -1064,22 +1065,32 @@ pub fn encode(command: Command, buf: &mut [u8]) -> Result<usize, EncodeError> {
 pub fn decode(buf: &[u8]) -> Result<(usize, CommandReply), DecodeError> {
     let mut unpacker = Unpacker::new(buf);
 
-    let payload_len = match unpacker.unpack_u8()? {
+    let start = unpacker.unpack_u8()?;
+    let payload_len = match start {
         FRAME_START_SHORT => unpacker.unpack_u8()? as usize,
         FRAME_START_LONG => unpacker.unpack_u16()? as usize,
         _ => return Err(DecodeError::InvalidFrame),
     };
-    let header_len = unpacker.pos;
-    let reply = CommandReply::unpack_from(&mut unpacker, payload_len)?;
-
-    // Knowing the payload length upfront isn't strictly necessary here, but it
-    // provides an extra validation step: we can confirm that the frame is
-    // well-formed and report an error if the declared length doesn't match the
-    // actual payload length.
-    if payload_len != unpacker.pos - header_len {
+    if payload_len == 0 || (start == FRAME_START_LONG && payload_len < 255) {
         return Err(DecodeError::InvalidFrame);
     }
-    let payload = &unpacker.buf[header_len..unpacker.pos];
+    let header_len = unpacker.pos;
+    let payload_end = header_len + payload_len;
+    let payload = &buf[header_len..payload_end.min(buf.len())];
+    let mut payload_unpacker = Unpacker::new(payload);
+    let reply =
+        CommandReply::unpack_from(&mut payload_unpacker, payload_len).map_err(
+            |error| match error {
+                DecodeError::IncompleteData if buf.len() >= payload_end + 3 => {
+                    DecodeError::InvalidFrame
+                }
+                error => error,
+            },
+        )?;
+    if payload_unpacker.pos != payload_len {
+        return Err(DecodeError::InvalidFrame);
+    }
+    unpacker.pos = payload_end;
     let checksum_expected = unpacker.unpack_u16()?;
     if unpacker.unpack_u8()? != FRAME_END {
         return Err(DecodeError::InvalidFrame);

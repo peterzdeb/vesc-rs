@@ -128,7 +128,7 @@ impl<'a> Unpacker<'a> {
     }
 
     #[inline]
-    pub(crate) fn consume(&mut self, amount: usize) -> Result<&[u8], DecodeError> {
+    fn consume(&mut self, amount: usize) -> Result<&[u8], DecodeError> {
         if self.pos + amount > self.buf.len() {
             return Err(DecodeError::IncompleteData);
         }
